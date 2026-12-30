@@ -87,6 +87,8 @@ local State = {
 	PictureESP = false,
 	SwitchESP = false,
 	MirrorESP = false,
+	PointESP = false, -- points of interest you still need
+	PointFoundESP = false,
 	EntityAlert = false,
 	AlertRange = 60,
 	TpDistance = 30,
@@ -114,7 +116,7 @@ local SAVED_KEYS = {
 	"Fullbright", "NoFog", "CustomFov", "FovValue", "FirstPerson", "NoSway",
 	"SpeedValue", "FlySpeed", "PlayerESP", "EntityESP", "ItemESP",
 	"TicketESP", "HangerESP", "DiceESP", "VendingESP", "DuckESP", "GiftESP", "OtherItemESP",
-	"DoorESP", "PictureESP", "SwitchESP", "MirrorESP",
+	"DoorESP", "PictureESP", "SwitchESP", "MirrorESP", "PointESP", "PointFoundESP",
 	"EntityAlert", "AlertRange", "TpDistance", "PullToCamera", "SafeDistance", "PhotoWindow", "AutoShot",
 	"ClearView", "XmasESP", "InstantInteract", "AntiAfk",
 }
@@ -943,6 +945,9 @@ local ItemKinds = {
 		PictureSpot = { Switch = "PictureESP", Label = "Picture spot", NoOutline = true, Color = Color3.fromRGB(190, 140, 255) },
 		Lightswitch = { Switch = "SwitchESP", Label = "Light switch", Color = Color3.fromRGB(200, 200, 170) },
 		Mirror = { Switch = "MirrorESP", Label = "Mirror", Whole = true, Color = Color3.fromRGB(150, 225, 235) },
+		-- Points of interest are invisible zones too. Item gives them the bigger label.
+		Point = { Switch = "PointESP", Item = true, NoOutline = true, Color = Color3.fromRGB(64, 255, 196) },
+		PointFound = { Switch = "PointFoundESP", Item = true, NoOutline = true, Color = Color3.fromRGB(140, 170, 150) },
 	},
 	ItemSwitches = { "TicketESP", "HangerESP", "DiceESP", "VendingESP", "DuckESP", "GiftESP", "OtherItemESP" },
 	Range = 300, -- studs, for everything that is not an item
@@ -1064,6 +1069,327 @@ function ItemKinds.outline()
 	end
 end
 
+-- Points of interest: places the game counts when you walk in. The map only loads around you, so a point
+-- is remembered for the session once its zone was loaded.
+-- What the game calls those zones is not measured yet, so no path is assumed. Something is a point when the
+-- game itself says so, with a tag, folder or part that has "Interest", "POI" or "AOI" in its name. Without
+-- any of those, it is a folder of invisible zones where at least half are named like known points.
+do
+	local Points = {
+		Hint = "Places the game counts when you walk in",
+		Note = nil, -- the line under the switches
+		Watching = false, -- a switch is on
+		Spots = {}, -- points seen so far: { Key, Name, Position, Marker }
+		Seen = {}, -- zones that already went through add
+		Folders = {}, -- folders the game calls points of interest
+		Zones = {}, -- parts it calls that
+		Votes = {}, -- folder -> set of known points it has zones for
+		NewVotes = false,
+		Voted = nil, -- the folder that won on names
+		Merge = 60, -- studs, zones of the same known point this close count as one
+		Known = {}, -- key -> name
+		Read = {}, -- text -> what it means, so every name is only analyzed once
+	}
+	ItemKinds.Points = Points
+
+	-- "The Pit", "ThePit" and "the_pit" are the same point.
+	function Points.key(name)
+		return (string.gsub(string.gsub(string.lower(name), "[^%w]", ""), "^the", ""))
+	end
+
+	-- Names from player guides, up to the Christmas update of Dec 24 2026. Only used to recognize the game's
+	-- objects. A point that is missing here still shows up, under the name the game gives it.
+	for _, name in ipairs({
+		-- The Lobby
+		"Festive Room", "Pitfalls", "OG Image", "The Neighborhood", "Clarks Kitchen", "The Pit", "Blue House", "TV",
+		"Odd Abstract Objects", "Couch Room", "Lawn Grass", "Pots Sign", "Forgotten Livingroom", "Power Poles",
+		"Sun Pool Room", "Throne Room", "Laundry Room", "Everything Must Go", "Deltaroom(s)", "Courtroom",
+		"Cluttered Equipment", "Misremembered Therapist Room", "Vacation Land",
+		-- Red Neighborhood, The End, Cap'n Clark's Unseen Empire
+		"Red Neighborhood", "Overgrown Street", "The End", "Backrooms Mural", "Clarks Basement",
+		-- The Poolrooms, The Promised Future, Pipedreams
+		"Skylight in the Basement", "Beach Room", "Skylight Room", "Spiral Staircase", "Angel Statue", "Big Open Room",
+		"Green Neon Pool", "Courtyard Pool", "Ominous Vending Machine", "Big Hallway", "Odd Piperoom", "Concrete Gap",
+		-- Liminal Home, Liminal Hotel
+		"The Pink Room", "Backyard", "Giant Chair", "Street", "Empty Shelves", "Bedroom", "Familiar Stairway",
+		"Gramophone Room", "Hotel Bedroom", "Waiting Room", "The Foyer", "The Lounge", "The Showroom", "Hotel Atrium",
+		-- Empty Studio, Dead Mall, Desolate Office, Red City
+		"Fake Houses", "Red Windows", "Speaker Room", "Arcade", "Mannequins...", "Cinema", "Playspace", "Theater Exit",
+		"Anchor Store", "Amber Light", "Maintenance Junction", "Exterior Pocket", "The Skybridge", "Crossing In Red",
+		"Freeway Tunnel",
+		-- Dreamcore, The Motion, The Edward
+		"A Sunny Day", "Rolling Hills", "Relativity", "The Rabbit Hole", "Motion", "A Perfect Neighborhood",
+		"Backyard Party", "Dip",
+		-- Festive Rooms
+		"Magical Lights", "Festive Home", "Candy Cane Hallway", "Winter Wonderland", "A Christmas Welcoming",
+		"A Furniture Spectacle", "Layout Extrapolation",
+	}) do
+		Points.Known[Points.key(name)] = name
+	end
+
+	-- The key of the known point a text stands for, or nil, and whether it says point or area of interest.
+	-- SPAWNPOINT and POISON do not say that.
+	function Points.read(text)
+		local read = Points.Read[text]
+		if not read then
+			local key, lower = Points.key(text), string.lower(text)
+			read = {
+				Key = Points.Known[key] and key or nil,
+				Says = string.find(lower, "interest", 1, true) ~= nil
+					or string.find(lower, "^[pa]ois?$") ~= nil
+					or string.find(text, "AOI", 1, true) ~= nil
+					or (string.find(text, "POI", 1, true) ~= nil and string.find(text, "POI[NS][TO]") == nil),
+			}
+			Points.Read[text] = read
+		end
+		return read.Key, read.Says
+	end
+
+	-- The known point an object stands for, by its name or one of its attributes.
+	function Points.keyOf(obj)
+		local key = Points.read(obj.Name)
+		if not key then
+			for _, value in pairs(obj:GetAttributes()) do
+				key = key or type(value) == "string" and Points.read(value) or nil
+			end
+		end
+		return key
+	end
+
+	-- Looks at one object of the map while a switch is on.
+	function Points.look(obj)
+		local isPart = obj:IsA("BasePart")
+		if not isPart and not obj:IsA("Model") and not obj:IsA("Folder") then
+			return
+		end
+		local key, says = Points.read(obj.Name)
+		if says then
+			local list = isPart and Points.Zones or Points.Folders
+			list[obj] = true
+		end
+		-- Names only count on what can be a zone, a part you neither see nor bump into. Other things called
+		-- TV or Street are props.
+		if not isPart or obj.CanCollide or obj.Transparency < 1 then
+			return
+		end
+		key = key or Points.keyOf(obj)
+		local folder = key and obj.Parent
+		while folder and folder:IsDescendantOf(workspace) do
+			Points.Votes[folder] = Points.Votes[folder] or {}
+			Points.Votes[folder][key] = true
+			Points.NewVotes = true
+			folder = folder:IsA("Folder") and folder.Parent -- the points can be sorted into a folder per level
+		end
+	end
+
+	-- Adds the zones in a folder to list. Stops with false when there are more than most.
+	function Points.gather(folder, list, most)
+		for _, child in ipairs(folder:GetChildren()) do
+			if child:IsA("Folder") then
+				if not Points.gather(child, list, most) then
+					return false
+				end
+			elseif child:IsA("BasePart") or child:IsA("Model") then
+				table.insert(list, child)
+				if #list > most then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
+	-- The folder whose zones are named like known points, or nil. It takes two of them, and every other zone
+	-- in the folder counts against it.
+	function Points.vote()
+		local best, most, lead = nil, 0, 0
+		for folder, keys in pairs(Points.Votes) do
+			local count, zones = 0, {}
+			for _ in pairs(keys) do
+				count += 1
+			end
+			if count >= 2 and folder:IsDescendantOf(workspace) and Points.gather(folder, zones, count * 2) then
+				local score = count * 2 - #zones
+				if not best or score > lead or (score == lead and count > most) then
+					best, most, lead = folder, count, score
+				end
+			end
+		end
+		return best
+	end
+
+	-- Every zone that is loaded right now.
+	function Points.loaded()
+		local list = {}
+		local tags = game:GetService("CollectionService")
+		for _, tag in ipairs(tags:GetAllTags()) do
+			local _, says = Points.read(tag)
+			for _, obj in ipairs(says and tags:GetTagged(tag) or {}) do
+				table.insert(list, obj)
+			end
+		end
+		for folder in pairs(Points.Folders) do
+			Points.gather(folder, list, math.huge)
+		end
+		for zone in pairs(Points.Zones) do
+			table.insert(list, zone)
+		end
+		if #list == 0 then
+			if Points.NewVotes then
+				Points.NewVotes = false
+				Points.Voted = Points.vote()
+			end
+			if Points.Voted then
+				Points.gather(Points.Voted, list, math.huge)
+			end
+		end
+		return list
+	end
+
+	-- The name to show for a zone, and whether it is a known one.
+	function Points.nameOf(zone)
+		local key = Points.keyOf(zone) or (zone.Parent:IsA("Model") and Points.keyOf(zone.Parent))
+		if key then
+			return Points.Known[key], true
+		end
+		local name = zone.Name
+		local _, says = Points.read(name)
+		if says then -- all zones share that name, so only an attribute can tell them apart
+			name = "Point of interest"
+			for _, value in pairs(zone:GetAttributes()) do
+				name = type(value) == "string" and value ~= "" and value or name
+			end
+		end
+		return (string.gsub(name, "(%l)(%u)", "%1 %2")), false
+	end
+
+	function Points.add(zone)
+		if Points.Seen[zone] or not zone:IsDescendantOf(workspace) then
+			return
+		end
+		local position
+		if zone:IsA("BasePart") then
+			position = zone.Position
+		elseif zone:IsA("Model") and zone:FindFirstChildWhichIsA("BasePart", true) then
+			position = zone:GetBoundingBox().Position
+		else
+			return -- its parts are not loaded yet
+		end
+		Points.Seen[zone] = true
+		local name, known = Points.nameOf(zone)
+		local key = Points.key(name)
+		for _, spot in ipairs(Points.Spots) do
+			if spot.Key == key and (spot.Position - position).Magnitude < (known and Points.Merge or 5) then
+				return
+			end
+		end
+		table.insert(Points.Spots, { Key = key, Name = name, Position = position })
+	end
+
+	-- The points you already have as a set of keys, or nil when the game's list is not recognized. The game
+	-- keeps the Album's entities in PlayerData.Stats, one folder per collection and one attribute per name.
+	function Points.found()
+		local data = LocalPlayer:FindFirstChild("PlayerData")
+		local stats = data and data:FindFirstChild("Stats")
+		local best, most = nil, 1
+		for _, folder in ipairs(stats and stats:GetChildren() or {}) do
+			local keys, count = {}, 0
+			local function add(name, value)
+				if value and value ~= 0 then
+					local key = Points.key(name)
+					keys[key] = true
+					count += Points.Known[key] and 1 or 0
+				end
+			end
+			for name, value in pairs(folder:GetAttributes()) do
+				add(name, value)
+			end
+			for _, child in ipairs(folder:GetChildren()) do
+				add(child.Name, not child:IsA("ValueBase") or child.Value)
+			end
+			local _, says = Points.read(folder.Name)
+			if says then
+				return keys
+			end
+			-- Not the picture spots, a few of them share their name with a point.
+			if count > most and not string.find(string.lower(folder.Name), "pic", 1, true) then
+				best, most = keys, count
+			end
+		end
+		return best
+	end
+
+	-- Adds the points whose switch is on to want.
+	function Points.collect(want)
+		if not Points.Watching then
+			return
+		end
+		for _, zone in ipairs(Points.loaded()) do
+			Points.add(zone)
+		end
+		local found = Points.found()
+		local have = 0
+		for _, spot in ipairs(Points.Spots) do
+			local kind = "Point"
+			if found and found[spot.Key] then
+				kind = "PointFound"
+				have += 1
+			end
+			if State[ItemKinds.Info[kind].Switch] then
+				spot.Marker = spot.Marker or create("Attachment", {
+					Name = "BackroomsPoint",
+					Position = spot.Position,
+					Parent = workspace.Terrain,
+				})
+				want[spot.Marker] = { kind, spot.Name, spot.Marker }
+			end
+		end
+		if #Points.Spots == 0 then
+			Points.Note.Text = "None recognized yet. More of the map loads as you walk"
+		elseif found then
+			Points.Note.Text = string.format("%d seen so far, you already found %d of them", #Points.Spots, have)
+		else
+			Points.Note.Text = string.format("%d seen so far. Your progress could not be read, so all count as to find", #Points.Spots)
+		end
+	end
+
+	-- Starts or stops looking, after one of the switches changed.
+	function Points.watch()
+		local on = State.PointESP or State.PointFoundESP
+		if on == Points.Watching then
+			return
+		end
+		Points.Watching = on
+		if on then
+			task.spawn(function()
+				for index, obj in ipairs(workspace:GetDescendants()) do
+					if not Points.Watching then
+						return
+					end
+					Points.look(obj)
+					if index % 2000 == 0 then
+						task.wait()
+					end
+				end
+			end)
+			return
+		end
+		Points.Note.Text = Points.Hint
+		for _, spot in ipairs(Points.Spots) do
+			if spot.Marker then
+				spot.Marker:Destroy()
+				spot.Marker = nil
+			end
+		end
+	end
+
+	track(workspace.DescendantAdded:Connect(function(obj)
+		if Points.Watching then
+			Points.look(obj)
+		end
+	end))
+end
+
 local function removeESP(target)
 	local entry = ESP[target]
 	if not entry then
@@ -1157,6 +1483,7 @@ local function collectWanted()
 	end
 
 	ItemKinds.collect(want)
+	ItemKinds.Points.collect(want)
 
 	if State.XmasESP then
 		local prompt = Xmas.prompt()
@@ -2872,6 +3199,16 @@ do
 		Refreshers.ItemESP()
 		syncESP()
 	end
+	addSection(EspTab, "Points of interest")
+	local function onPoints()
+		ItemKinds.Points.watch()
+		syncESP()
+	end
+	UI.chips(EspTab, {
+		{ "Still to find", "PointESP", onPoints, ItemKinds.Info.Point.Color },
+		{ "Already found", "PointFoundESP", onPoints, ItemKinds.Info.PointFound.Color },
+	})
+	ItemKinds.Points.Note = addNote(EspTab, ItemKinds.Points.Hint)
 	addSection(EspTab, "One item at a time")
 	local items = {}
 	for _, kind in ipairs({ "HotelTicket", "ClarkWeapon", "Dice", "VendingMachine", "EvilDuck", "WinterfestDecoration", "Other" }) do
