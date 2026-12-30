@@ -1073,11 +1073,14 @@ end
 -- is remembered for the session once its zone was loaded.
 -- What the game calls those zones is not measured yet, so no path is assumed. Something is a point when the
 -- game itself says so, with a tag, folder or part that has "Interest", "POI" or "AOI" in its name. Without
--- any of those, it is a folder of invisible zones where at least half are named like known points.
+-- any of those, it is a folder of invisible zones where at least half are named like known points. That
+-- found all 89 of them in V2.82 (Dec 30 2026).
 do
 	local Points = {
 		Hint = "Places the game counts when you walk in",
 		Note = nil, -- the line under the switches
+		Button = nil, -- TP
+		Total = 89, -- all points in V2.82 (Dec 30 2026), read off the game's card when it shows
 		Watching = false, -- a switch is on
 		Spots = {}, -- points seen so far: { Key, Name, Position, Marker }
 		Seen = {}, -- zones that already went through add
@@ -2899,6 +2902,7 @@ function UI.chips(tab, chips)
 			setToggle(key, not State[key])
 		end)
 	end
+	return grid
 end
 
 local function addSlider(tab, text, key, suffix)
@@ -3204,10 +3208,23 @@ do
 		ItemKinds.Points.watch()
 		syncESP()
 	end
-	UI.chips(EspTab, {
+	local switches = UI.chips(EspTab, {
 		{ "Still to find", "PointESP", onPoints, ItemKinds.Info.Point.Color },
 		{ "Already found", "PointFoundESP", onPoints, ItemKinds.Info.PointFound.Color },
 	})
+	-- TP shares their line.
+	local line = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 34),
+		BackgroundTransparency = 1,
+		LayoutOrder = switches.LayoutOrder,
+		Parent = EspTab.Page,
+	})
+	switches.Size = UDim2.new(1, -70, 1, 0)
+	switches.Parent = line
+	local tp = styledButton("accent", "TP", line)
+	tp.Position = UDim2.new(1, -64, 0, 0)
+	tp.Size = UDim2.fromOffset(64, 34)
+	ItemKinds.Points.Button = tp
 	ItemKinds.Points.Note = addNote(EspTab, ItemKinds.Points.Hint)
 	addSection(EspTab, "One item at a time")
 	local items = {}
@@ -4497,6 +4514,300 @@ Xmas.GoDecoButton.MouseButton1Click:Connect(function()
 	task.spawn(Xmas.go, Xmas.goDecoration)
 end)
 Xmas.Tab.OnOpen = Xmas.refresh
+
+-- TP for points of interest: goes to every one you still need, the nearest first, and stays in it until the
+-- game counts it. Done on a new account on Dec 30 2026 (V2.82): all 89 points and the Explorer badge.
+do
+	local Points = ItemKinds.Points
+	local Tour = {
+		Running = false,
+		Search = 60, -- seconds to look for more points on the map after the last one
+		-- Loading the map: every part that is there leads to the piece of map around it.
+		Cell = 128, -- studs
+		Reached = {},
+		Queue = {},
+		Index = 0,
+		Started = false,
+	}
+
+	local function alive()
+		local _, hum, root = getCharacter()
+		return hum ~= nil and root ~= nil and hum.Health > 0
+	end
+
+	function Tour.reach(part)
+		local cell = part.Position / Tour.Cell
+		local key = string.format("%.0f,%.0f,%.0f", cell.X, cell.Y, cell.Z)
+		if not Tour.Reached[key] then
+			Tour.Reached[key] = true
+			table.insert(Tour.Queue, part.Position)
+		end
+	end
+
+	function Tour.startMap()
+		if Tour.Started then
+			return
+		end
+		Tour.Started = true
+		track(workspace.DescendantAdded:Connect(function(obj)
+			if obj:IsA("BasePart") then
+				Tour.reach(obj)
+			end
+		end))
+		for index, obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("BasePart") then
+				Tour.reach(obj)
+			end
+			if index % 2000 == 0 then
+				task.wait()
+			end
+		end
+	end
+
+	-- Loads the next piece. False when there is none left.
+	function Tour.loadNext()
+		local position = Tour.Queue[Tour.Index + 1]
+		if not position then
+			return false
+		end
+		Tour.Index += 1
+		loadArea(position, 2)
+		return true
+	end
+
+	-- How many entries your progress has. The game adds one for every point it counts. Entities, picture
+	-- spots and the event have their own, which say nothing about points.
+	function Tour.entries()
+		local count = 0
+		local function add(holder)
+			for _, value in pairs(holder:GetAttributes()) do
+				count += value and 1 or 0
+			end
+			for _, child in ipairs(holder:GetChildren()) do
+				if child.Name ~= "Entities" and child.Name ~= "Winterfest" and not string.find(child.Name, "Pic", 1, true) then
+					count += child:IsA("BoolValue") and not child.Value and 0 or 1
+					add(child)
+				end
+			end
+		end
+		local data = LocalPlayer:FindFirstChild("PlayerData")
+		if data then
+			add(data)
+		end
+		return count
+	end
+
+	-- The total is on the card the game shows for a new point, like 30/89 under "Points Of Interest". The
+	-- first number is no use: the cards come one after another, so it lags far behind.
+	function Tour.readTotal()
+		local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		for _, label in ipairs(gui and gui:GetDescendants() or {}) do
+			local shown, total
+			if label:IsA("TextLabel") then
+				shown, total = string.match(label.Text, "^%s*(%d+)%s*/%s*(%d+)%s*$")
+			end
+			if total and tonumber(shown) > 0 then -- 0 is what an unused card can say
+				for _, near in ipairs(label.Parent:GetDescendants()) do
+					if near:IsA("TextLabel") and string.find(string.lower(near.Text), "points of interest", 1, true) then
+						Points.Total = tonumber(total)
+						return
+					end
+				end
+			end
+		end
+	end
+
+	-- Returns the message for the end.
+	function Tour.run(token)
+		local tried, deaths, missed = {}, {}, {}
+		local counted = 0
+		local stand = nil -- where you are held, nil lets you go
+		local _, _, startRoot = getCharacter()
+		if not startRoot or not alive() then
+			return "Your character is not ready"
+		end
+		local home = startRoot.CFrame
+
+		local function live()
+			return Running and token == Bring.Token
+		end
+
+		-- How many points you have. The game's list also knows the ones from before.
+		local function have()
+			local count = 0
+			for _ in pairs(Points.found() or {}) do
+				count += 1
+			end
+			return math.max(count, counted)
+		end
+
+		-- Holds you at a spot until stop() is true or the time is up. False when you died.
+		local function hold(position, seconds, stop)
+			stand = position
+			local limit = os.clock() + seconds
+			repeat
+				RunService.Heartbeat:Wait()
+				if not alive() then
+					stand = nil
+					return false
+				end
+			until os.clock() >= limit or stop()
+			return true
+		end
+
+		-- Stands in a point until it counts, stepping out and back in between tries. Nil when you died there.
+		local function visit(point)
+			local center = point.Position
+			loadArea(center, 3)
+			prepareSearch()
+			local floor = findFloor(center, 60)
+			local before = Tour.entries()
+			local function stop()
+				return not live() or Tour.entries() > before
+			end
+			for try, inside in ipairs({ center, floor and floor + Vector3.new(0, 3, 0) or center, center }) do
+				if try > 1 and not hold(center + Vector3.new(0, 60, 0), 0.4, stop) then
+					return nil
+				end
+				if not hold(inside, 2, stop) then
+					return nil
+				end
+				if stop() then
+					break
+				end
+			end
+			local ok = Tour.entries() > before
+			hold(stand, 0.4, function() -- a short break before the next teleport
+				return not live()
+			end)
+			return ok
+		end
+
+		-- The nearest point you still need, or nil when none is known right now.
+		local function nextPoint()
+			local found = Points.found() or {}
+			local best, nearest = nil, math.huge
+			for _, point in ipairs(Points.Spots) do
+				local distance = (point.Position - myPosition()).Magnitude
+				if not tried[point] and not found[point.Key] and distance < nearest then
+					best, nearest = point, distance
+				end
+			end
+			return best
+		end
+
+		local function tour()
+			Tour.startMap()
+			local lastFound = os.clock()
+			while live() do
+				if not alive() then
+					notify("You died, waiting for the respawn", true, THEME.Danger)
+					local limit = os.clock() + 25
+					while live() and not alive() and os.clock() < limit do
+						task.wait(0.2)
+					end
+					if live() and not alive() then
+						return "You did not respawn. Tap TP again when you are back"
+					end
+					task.wait(1)
+				end
+				syncESP()
+				local point = nextPoint()
+				if point then
+					notify(string.format("%s  ·  %d of %d", point.Name, have(), Points.Total), true, THEME.Accent)
+					local ok = visit(point)
+					if ok == nil then
+						deaths[point] = (deaths[point] or 0) + 1
+					end
+					tried[point] = ok ~= nil or deaths[point] >= 2
+					if ok then
+						counted += 1
+					elseif tried[point] and live() then
+						table.insert(missed, point.Name)
+					end
+					lastFound = os.clock()
+					if ok == false and have() >= Points.Total then
+						break -- you have them all, so this one is not a real point
+					end
+				else
+					Tour.readTotal()
+					local left = math.ceil(lastFound + Tour.Search - os.clock())
+					if have() >= Points.Total or left <= 0 then
+						break
+					end
+					notify(string.format("%d of %d  ·  looking for the rest, %ds left", have(), Points.Total, left), true, THEME.Accent)
+					if stand then
+						stand = home.Position + Vector3.new(0, 3, 0)
+					end
+					if not Tour.loadNext() then
+						break
+					end
+				end
+			end
+			if not live() then
+				return string.format("Stopped at %d of %d points", have(), Points.Total)
+			elseif have() >= Points.Total then
+				return string.format("All %d points found", have())
+			end
+			local why = "the rest did not show up on the map"
+			if #missed > 0 then
+				why = table.concat(missed, ", ", 1, math.min(#missed, 3)) .. (#missed > 3 and " and more" or "") .. " did not count"
+			end
+			return string.format("%d of %d points found, %s", have(), Points.Total, why)
+		end
+
+		local pin = track(RunService.Heartbeat:Connect(function()
+			local _, _, root = getCharacter()
+			if stand and root then
+				root.CFrame = CFrame.new(stand) * root.CFrame.Rotation
+				root.AssemblyLinearVelocity = Vector3.zero
+			end
+		end))
+		local ghost = track(RunService.Stepped:Connect(stepNoclip))
+		local ok, message = pcall(tour)
+		if not ok then
+			warn("[Backrooms] " .. tostring(message))
+			message = "TP failed"
+		end
+		if Running and stand then
+			loadArea(home.Position, 3)
+		end
+		local moved = stand ~= nil
+		stand = nil
+		pin:Disconnect()
+		ghost:Disconnect()
+		if not State.Noclip then
+			onNoclip(false)
+		end
+		local _, _, root = getCharacter()
+		if moved and root and alive() then
+			root.CFrame = home
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+		return message
+	end
+
+	Points.Button.MouseButton1Click:Connect(function()
+		if Tour.Running then
+			Bring.Token += 1
+			return
+		end
+		if Bring.Running or TeleportBusy or Xmas.Running then
+			notify("Wait for the current run to finish")
+			return
+		end
+		Tour.Running, Bring.Running = true, true
+		Bring.Token += 1
+		UI.paint(Points.Button, "danger", "Stop")
+		setToggle("PointESP", true) -- the points are only looked for while a switch is on
+		local message = Tour.run(Bring.Token)
+		Tour.Running, Bring.Running = false, false
+		if Running then
+			UI.paint(Points.Button, "accent", "TP")
+			notify(message, false, THEME.Accent)
+		end
+	end)
+end
 
 local function toggleWindow()
 	Window.Visible = not Window.Visible
